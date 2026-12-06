@@ -11,6 +11,7 @@ pub mod start;
 pub mod transform;
 pub mod utf8;
 pub mod xattr;
+pub mod logging;
 
 use std::mem::take;
 use std::thread;
