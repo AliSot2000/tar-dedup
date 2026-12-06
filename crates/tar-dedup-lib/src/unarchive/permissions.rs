@@ -78,8 +78,14 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     } else {
         (0, 0)
     };
-    rt.progress.set_phase_total(file_pending + file_done + dir_pending + dir_done);
-    rt.progress.set_phase_position(file_done + dir_done);
+    let total = file_pending + file_done + dir_pending + dir_done;
+    let pending = file_pending + dir_pending;
+    let done_previous = file_done + dir_done;
+    rt.progress.set_phase_total(total);
+    rt.progress.set_phase_position(done_previous);
+    tracing::info!(
+        "starting permissions: total {total}, processing {total}, pending {pending} entries"
+    );
 
     if rt.config.placement.link_tree {
         apply_permissions_link_sources(&rt, &mut recorder, &ps)?;
@@ -110,9 +116,8 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
         "permissions: propagated {applied} applied and {errored} error metadata flags to files"
     );
     tracing::info!(
-        "permissions done: processed {} of {}, {} error(s)",
-        file_pending + dir_pending,
-        file_pending + file_done + dir_pending + dir_done,
+        "permissions done: total {total}, done now {pending}, done previously {done_previous}, \
+         {} error(s)",
         rt.db.count_errors(Some("permissions"))?,
     );
 
