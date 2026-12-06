@@ -16,6 +16,7 @@ use fs4::fs_std::FileExt;
 use crate::archive_footer;
 use crate::common::cleanup::{self, CleanupMode};
 use crate::common::defaults::SNAPSHOT_INIT_TAR_NAME;
+use crate::common::logging::handle_integrity_result;
 use crate::common::start::{
     ProductPresence, StartAction, StartPolicy, WorkPresence, resolve_start,
 };
@@ -344,6 +345,7 @@ fn verify_after_phase(rt: &ArchiveRTArgs, phase: PipelinePhase) -> Result<()> {
             phase.as_str(),
         ),
     }
+    handle_integrity_result(&result, total, started, phase.as_str());
     result
 }
 
