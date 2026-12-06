@@ -1,5 +1,14 @@
 # Keeping track of design decisions that are not properly written down otherwise
 
+## atime vs mtime
+After repeatedly deciding not using `atime` and then readding the task to evaluate if we want to use `atime`, it shall 
+be noted:    
+Our repeated accesses to files and their metadata has the potential to modify the `atime` and thus invalidate any work 
+done with it. Additionally, `atime` might behave differently on different platforms, filesystems and might be 
+buffered, clobbered, etc. Additionally, it would create a lot of overhead to compare `atime`, `mtime`, both - and then 
+in what order? `atime` -> `mtime`, `mtime` -> `atime`, `mtime` OR `atime`, `mtime` AND `atime`?    
+**Verdict: We capture `atime` but we never make decisions based on that.**
+
 ## Strip common prefix not per source + delete rows
 Due to the logic how it is implemented, we don't do it per source to avoid any unnoticed clobbering of files during the 
 place phase.    
