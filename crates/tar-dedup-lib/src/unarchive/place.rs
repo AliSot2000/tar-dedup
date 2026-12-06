@@ -1183,8 +1183,8 @@ fn check_path(config: &ExtractConfig, tgt: &Path, rec: &StrippedRecord)
     };
     let remove = if ftype != rec.ftype {
         if config.placement.remove_and_replace {
-            tracing::debug!("File type mismatch, expected {} got {}, removing",
-                rec.ftype.as_str(), ftype.as_str());
+            gated_debug(&format!("File type mismatch, expected {} got {}, removing",
+                rec.ftype.as_str(), ftype.as_str()));
             true
         } else {
             gated_debug(&format!(
