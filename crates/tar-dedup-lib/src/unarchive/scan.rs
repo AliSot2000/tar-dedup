@@ -286,6 +286,10 @@ fn run_bypass(
     let encoded = opened.count_encoded_payloads()?;
     rt.progress.set_phase_total(encoded);
     rt.progress.set_phase_kind(BarKind::Count);
+    tracing::info!(
+        "starting bypass scan: {encoded} encoded payload(s) in {}",
+        src_dir.display()
+    );
 
     let mut errored = 0u64;
     let mut extracted = 0u64;
@@ -358,12 +362,12 @@ fn run_bypass(
     // Any still-`archived` row had no payload found in the product dir → missing
     // (forced to `unarchived` so extraction proceeds; rehash/place will skip it).
     let missing = opened.promote_scan_remainders()?;
+    let all = opened.count_entries()?;
     tracing::info!(
-        "bypass scan done: extracted {}, missing {}, errored {}, {} unknown",
-        extracted, missing, errored, unknown,
+        "bypass scan done: total {all} entries, done now {extracted}, done previously 0, \
+         {errored} error(s); missing {missing}, unknown {unknown}",
     );
 
-    let all = opened.count_entries()?;
     let unarchived = opened.count_files_in_phase(FilePhase::Unarchived)?;
     debug_assert_eq!(
         all, unarchived,
@@ -478,6 +482,10 @@ fn run_inner(
     // Resume skip bound: members up to **and including** the last one fully
     // processed by an earlier pass are skipped
     let skip_processed_until = scan.saw_any_members.then_some(scan.last_member_index);
+    let previous_extracted = rt.db.as_ref()
+        .map(|d| d.count_extracted_canonical())
+        .transpose()?
+        .unwrap_or(0);
 
     for (m_idx, wrapped_entry) in archive
         .entries()
@@ -652,10 +660,10 @@ fn run_inner(
         "INVARIANT ERROR: after the scan gate every row must be 'unarchived'"
     );
 
+    let scan_done_now = present.saturating_sub(previous_extracted);
     tracing::info!(
-        "scan done: processed {} of {}, {} error(s)",
-        present,
-        paths,
+        "scan done: total {paths} entries, done now {scan_done_now}, \
+         done previously {previous_extracted}, {} error(s)",
         sdb.count_errors(Some("scan_tar"))?,
     );
 
