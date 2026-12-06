@@ -62,7 +62,13 @@ pub fn run(rt: &ExtractRTArgs, eager_filter: bool) -> Result<()> {
     //  - option should exist to provide the progress bars separately. (Extra progress bars when
     //    extracting during scan)
     //  - Phase should only be set in during the actual filter phase
-    if !rt.db.get_extract_filters_applied()? {
+    let total = rt.db.count_entries()?;
+    let pending = rt.db.count_files_in_phase(Unarchived)?;
+    tracing::info!(
+        "starting filter: total {total}, processing {total}, pending {pending} entries",
+    );
+    let filters_applied = rt.db.get_extract_filters_applied()?;
+    if !filters_applied {
         joint_filter_phase(
             false,
             rt.config.filter.anchored,
@@ -81,6 +87,12 @@ pub fn run(rt: &ExtractRTArgs, eager_filter: bool) -> Result<()> {
             |results| rt.db.apply_filter_result_extract(results.into_iter())
         )?;
         rt.db.set_extract_filters_applied(true)?;
+    } else {
+        tracing::info!(
+            "filter done: total {total}, done now 0, done previously {total}, \
+             {} error(s); already applied",
+            rt.db.count_errors(Some("filter"))?,
+        );
     }
     if !eager_filter {
         let updated = rt.db.global_mark_phase(FilePhase::ExtractFiltered)?;
