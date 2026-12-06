@@ -2,10 +2,12 @@
 
 **Project/Software Name:** tar-dedup
 
-**Copyright Holder / Project Entity:** Alexander Sotoudeh (the **"Maintainer"**),
-a private individual. This project is maintained personally by the Maintainer;
-it is not affiliated with, hosted by, or made on behalf of any university,
-employer, or other organization ("Juristische Person").
+**Copyright Holder:** Alexander Sotoudeh, acting in a personal capacity (the **"Maintainer"**).
+
+The current Maintainer is Alexander Sotoudeh. **"Maintainer"** also includes any
+subsequent person or entity to whom the then-current Maintainer transfers
+ownership of the Project and assigns this Agreement, including the rights granted
+under it.
 
 **Agreement collected via:** the project's CLA Assistant flow on pull requests.
 A signed copy may also be provided by email to the Maintainer.
