@@ -1242,9 +1242,19 @@ fn eager_delete_canonical_payloads(
     let cache_dir = rt.config.paths.extract_cache_dir();
     for canonical_id in rt.db.list_deletable_canonicals(out_ids)? {
         let Some(record) = rt.db.get_file_by_id::<StrippedRecord>(canonical_id)? else {
+            // TODO panic?
+            debug_assert!(
+                false,
+                "INVARIANT ERROR: Nothing deleted from files table during extraction."
+            );
             continue;
         };
         let Some(cid) = record.content_id() else {
+            // TODO panic?
+            debug_assert!(
+                false,
+                "INVARIANT ERROR: All carried canonical files MUST have a content_id."
+            );
             continue;
         };
         let target = cache_dir.join(cid.0);
