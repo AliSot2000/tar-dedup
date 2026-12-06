@@ -33,30 +33,37 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     rt.progress.inc_global(promoted);
     tracing::info!(promoted, "promoted entries to staged which aren't eligible");
 
-    if !rt.config.pipeline.stage_pass {
-        let promoted = rt.db.promote_sparsified_to_staged()?;
-        rt.progress.inc_global(promoted);
-        tracing::info!(promoted, "stage pass disabled; promoted sparsified payloads to staged");
-        return Ok(());
-    }
-
     // Progress across sessions: the workload counts every eligible canonical file
     // (both sparsified pending and already-staged done); the position is the
     // difference, so a resumed run keeps showing prior progress.
     let workload = rt.db.count_all_stage_candidates()?;
     let pending = rt.db.count_files_in_phase(FilePhase::Sparsified)?;
+    let done_previous = workload.saturating_sub(pending);
     rt.progress.set_phase_total(workload);
-    rt.progress.set_phase_position(workload.saturating_sub(pending));
-    if pending == 0 {
-        tracing::info!("stage complete (nothing to do)");
+    rt.progress.set_phase_position(done_previous);
+    tracing::info!(
+        "starting stage: total {workload}, processing {workload}, pending {pending} entries"
+    );
+
+    if !rt.config.pipeline.stage_pass {
+        let promoted = rt.db.promote_sparsified_to_staged()?;
+        rt.progress.inc_global(promoted);
+        tracing::info!(
+            "stage done: total {workload}, done now {promoted}, done previously {done_previous}, \
+             {} error(s); stage pass disabled",
+            rt.db.count_errors(Some("stage"))?,
+        );
         return Ok(());
     }
-    tracing::info!(
-        "starting stage: total {}, processing {}, pending {}",
-        rt.db.count_entries()?,
-        workload,
-        pending,
-    );
+
+    if pending == 0 {
+        tracing::info!(
+            "stage done: total {workload}, done now 0, done previously {workload}, {} error(s); \
+             nothing to do",
+            rt.db.count_errors(Some("stage"))?,
+        );
+        return Ok(());
+    }
 
     let mut recorder = Recorder::new(rt.db, !rt.config.process.no_errors, Some(rt.config.process.auto_flush_limit));
     let pool = ThreadPoolBuilder::new()
@@ -187,9 +194,8 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
 
     recorder.flush()?;
     tracing::info!(
-        "stage done: processed {} of {}, {} error(s)",
-        workload.saturating_sub(pending) + staged,
-        workload,
+        "stage done: total {workload}, done now {staged}, done previously {done_previous}, \
+         {} error(s)",
         rt.db.count_errors(Some("stage"))?,
     );
     // Live DB already lives in the flat work dir (`snapshot.sqlite`); tar-writer
