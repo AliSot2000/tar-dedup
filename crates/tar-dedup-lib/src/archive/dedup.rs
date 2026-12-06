@@ -78,14 +78,18 @@ fn run_regular_fsm(
     rt.progress.set_phase_position(phase_done);
 
     tracing::info!(
-        "starting dedup: total {}, processing {}, pending {}",
-        catalog,
-        phase_total,
+        "starting dedup: total {phase_total}, processing {phase_total}, \
+         pending {}; catalog {catalog}",
         phase_total.saturating_sub(phase_done),
     );
 
     if rt.db.count_pending_dedup_groups()? == 0 {
         sanity_check_flags(rt.db, prev_phase)?;
+        tracing::info!(
+            "dedup done: total {phase_total}, done now 0, done previously {phase_done}, \
+             {} error(s)",
+            rt.db.count_errors(Some("dedup"))?,
+        );
         return Ok(());
     }
 
@@ -143,9 +147,8 @@ fn run_regular_fsm(
             sanity_check_flags(rt.db, prev_phase)?;
             rt.db.drop_temp_dedup_table()?;
             tracing::info!(
-                "dedup done: processed {} of {}, {} error(s)",
-                phase_done + completed,
-                phase_total,
+                "dedup done: total {phase_total}, done now {completed}, \
+                 done previously {phase_done}, {} error(s)",
                 rt.db.count_errors(Some("dedup"))?,
             );
             Ok(())
@@ -163,19 +166,22 @@ fn run_bulk_mode(
     catalog: u64,
     promote: impl FnOnce(&Database, bool) -> Result<u64>)
     -> Result<()> {
+
     let total = rt.db.count_dedup_eligible_total(eager_filter)?;
     let done = rt.db.count_dedup_eligible_position(eager_filter)?;
     rt.progress.set_phase_total(total);
     rt.progress.set_phase_position(done);
     tracing::info!(
-        "starting dedup: total {}, processing {}, pending {}",
-        catalog,
-        total,
+        "starting dedup: total {total}, processing {total}, pending {}; catalog {catalog}",
         total.saturating_sub(done),
     );
 
     if total == 0 || done == total {
         sanity_check_flags(rt.db, prev_phase)?;
+        tracing::info!(
+            "dedup done: total {total}, done now 0, done previously {done}, {} error(s)",
+            rt.db.count_errors(Some("dedup"))?,
+        );
         return Ok(());
     }
 
@@ -183,9 +189,7 @@ fn run_bulk_mode(
     rt.progress.inc_both(moved);
     sanity_check_flags(rt.db, prev_phase)?;
     tracing::info!(
-        "dedup done: processed {} of {}, {} error(s)",
-        done + moved,
-        total,
+        "dedup done: total {total}, done now {moved}, done previously {done}, {} error(s)",
         rt.db.count_errors(Some("dedup"))?,
     );
     Ok(())
