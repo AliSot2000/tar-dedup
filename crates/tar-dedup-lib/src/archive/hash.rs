@@ -28,10 +28,8 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     let pending = rt.db.count_pending_hashable_files(eager_filter, detect_hardlinks)?;
     let already_hashed = hash_needed.saturating_sub(pending);
     tracing::info!(
-        "starting hash: total {}, processing {}, pending {}",
-        total_entries,
-        hash_needed,
-        pending,
+        "starting hash: total {hash_needed}, processing {hash_needed}, pending {pending} \
+         entries; catalog {total_entries}",
     );
 
     rt.progress.set_phase_total(hash_needed);
@@ -41,6 +39,10 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     rt.progress.inc_global(total_entries - hash_needed);
 
     if pending == 0 {
+        tracing::info!(
+            "hash done: total {hash_needed}, done now 0, done previously {already_hashed}, {} error(s)",
+            rt.db.count_errors(Some("hash"))?,
+        );
         return Ok(());
     }
 
@@ -102,9 +104,8 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
         }
         false => {
             tracing::info!(
-                "hash done: processed {} of {}, {} error(s)",
-                already_hashed + completed,
-                hash_needed,
+                "hash done: total {hash_needed}, done now {completed}, \
+                 done previously {already_hashed}, {} error(s)",
                 rt.db.count_errors(Some("hash"))?,
             );
             rt.db.drop_hash_queue()?;
