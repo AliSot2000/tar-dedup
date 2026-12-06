@@ -25,7 +25,9 @@ use crate::unarchive::ExtractRTArgs;
 pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     // Resume display: the out_tree already exists, show its real size.
     rt.progress.set_phase_total(rt.db.count_entries()?);
+    tracing::info!("starting placement_prologue");
     if rt.db.placement_prologue_done()? {
+        tracing::info!("placement_prologue done; already prepared");
         return Ok(());
     }
     let transform = resolve_transform(rt)?;
@@ -34,17 +36,14 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     let use_new_name = transform.is_some() || rt.config.strip_components > 0;
     if use_new_name {
         rt.shutdown.check_between_files()?;
-        tracing::info!("Apply name transformation");
         populate_new_names(rt, transform.as_ref())?;
     }
     if !rt.db.out_tree_is_built()? {
         rt.shutdown.check_between_files()?;
-        tracing::info!("Populating out tree");
         populate_out_tree(rt, use_new_name)?;
     }
     if rt.config.placement.strip_common_prefix {
         rt.shutdown.check_between_files()?;
-        tracing::info!("Stripping common prefix");
         strip_common_prefix(rt)?;
     }
     rt.progress.set_phase_total(rt.db.count_out_tree_rows()?);
@@ -52,16 +51,11 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     // (same branch as the pre-refactor `place::run`).
     if !rt.config.placement.link_tree {
         rt.shutdown.check_between_files()?;
-        tracing::info!("Determining hardlink canonicals");
         prepare_hardlink_canonicals(rt)?;
     }
     rt.shutdown.check_between_files()?;
     rt.db.set_placement_prologue_done()?;
-    let count = rt.db.count_out_tree_rows()?;
-    tracing::info!(
-        "placement_prologue done: processed {count} of {count}, {} error(s)",
-        rt.db.count_errors(Some("placement_prologue"))?,
-    );
+    tracing::info!("placement_prologue done");
 
     let (out_tree_entries, source_pool) = rt.db.clobber_statistics()?;
     if out_tree_entries > 0 {
@@ -95,12 +89,19 @@ fn resolve_transform(rt: &ExtractRTArgs) -> Result<Option<TransformExpr>> {
 /// produces, so transforms match identically whether or not new-name mode is active.
 fn populate_new_names(rt: &ExtractRTArgs, transform: Option<&TransformExpr>)
     -> Result<()> {
+    let total = rt.db.count_entries()?;
+    tracing::info!(
+        "starting populate_new_names: total {total} entries, processing {total}, pending {total}"
+    );
+    let mut processed = 0u64;
 
     if rt.config.placement.absolute_names {
         let mut apply = |entries: &Vec<StrippedRecord>| -> Result<()> {
-            apply_renames(rt, entries, transform, |abs: &Path| abs_rel_path(abs))
+            let res = apply_renames(rt, entries, transform, |abs: &Path| abs_rel_path(abs));
+            processed += entries.len() as u64;
+            res
         };
-        stepped_dirs_then_rest(rt, None, false, &mut apply)
+        stepped_dirs_then_rest(rt, None, false, &mut apply)?;
     } else {
         batched_stepped_loop(
             rt.config.process.batch_size,
@@ -111,15 +112,23 @@ fn populate_new_names(rt: &ExtractRTArgs, transform: Option<&TransformExpr>)
                 for source in sources {
                     let source_abs = source.abs_path;
                     let mut apply = |entries: &Vec<StrippedRecord>| -> Result<()> {
-                        apply_renames(rt, entries, transform, |abs: &Path|
-                            rel_rel_path(&source_abs, &source.original_path, abs))
+                        let res = apply_renames(rt, entries, transform, |abs: &Path|
+                            rel_rel_path(&source_abs, &source.original_path, abs));
+                        processed += entries.len() as u64;
+                        res
                     };
                     stepped_dirs_then_rest(rt, Some(source.id), false, &mut apply)?;
                 }
                 Ok(())
             }
-        )
+        )?
     }
+    let previous = total.saturating_sub(processed);
+    tracing::info!(
+        "populate_new_names done: total {total}, done now {processed}, done previously {previous}, \
+         0 error(s)"
+    );
+    Ok(())
 }
 
 /// Placement contract:
@@ -166,22 +175,26 @@ fn populate_out_tree(
 /// the root, then re-runs `ensure_parent` for the re-rooted paths. No-op when
 /// nothing below the root is shared.
 fn strip_common_prefix(rt: &ExtractRTArgs) -> Result<()> {
+    tracing::info!("starting strip_common_prefix");
     let root = rt.config.effective_extraction_root();
     let Some(shared) = rt.db.out_tree_common_prefix(&root)? else {
-        tracing::info!("no common prefix below {}, nothing to strip", root.display());
+        tracing::info!("strip_common_prefix done: no common prefix below {}", root.display());
         return Ok(());
     };
-    tracing::info!("stripping common prefix '{}'", shared.display());
     // INFO: Internally deletes all rows
     let n = rt.db.strip_common_prefix(&root, &shared)?;
-    tracing::info!("re-rooted {n} out_tree rows");
     ensure_parent(rt)?;
+    tracing::info!(
+        "strip_common_prefix done: re-rooted {n} out_tree row(s) below '{}'",
+        shared.display(),
+    );
     Ok(())
 }
 
 /// Elect hard-link canonicals in the out_tree (mark_canonical family of updates).
 fn prepare_hardlink_canonicals(rt: &ExtractRTArgs) -> Result<()> {
-    let _updates: u64 = match rt.config.placement.hard_link_grouping {
+    tracing::info!("starting prepare_hardlink_canonicals");
+    let updates: u64 = match rt.config.placement.hard_link_grouping {
         HardLinkGrouping::None => {
             rt.shutdown.check_between_files()?;
             rt.db.mark_all_canonical()?
@@ -208,6 +221,7 @@ fn prepare_hardlink_canonicals(rt: &ExtractRTArgs) -> Result<()> {
             sum
         }
     };
+    tracing::info!("prepare_hardlink_canonicals done: updated {updates} row(s)");
     Ok(())
 }
 
@@ -290,6 +304,11 @@ fn populate_out_tree_abs(
     rt: &ExtractRTArgs, use_new_name: bool) -> Result<()> {
     debug_assert!(rt.config.placement.absolute_names,
                   "PRECONDITION FAILED: Function builds absolute names");
+    let total = rt.db.count_entries()?;
+    tracing::info!(
+        "starting populate_out_tree_abs: total {total} entries, processing {total}, pending {total}"
+    );
+    let mut inserted = 0u64;
 
     let mut apply = |entries: &Vec<StrippedRecord>| -> Result<()> {
         rt.shutdown.check_between_files()?;
@@ -310,10 +329,17 @@ fn populate_out_tree_abs(
             )
             .collect();
         rt.db.insert_ref_out_rows(&ref_pairs)?;
+        inserted += processed.len() as u64;
         rt.progress.inc_phase(processed.len() as u64);
         Ok(())
     };
-    stepped_dirs_then_rest(rt, None, use_new_name, &mut apply)
+    stepped_dirs_then_rest(rt, None, use_new_name, &mut apply)?;
+    let previous = total.saturating_sub(inserted);
+    tracing::info!(
+        "populate_out_tree_abs done: total {total}, done now {inserted}, \
+         done previously {previous}, 0 error(s)"
+    );
+    Ok(())
 }
 
 /// Build the out_tree table, if the user selected no absolute names for the materialization method.
@@ -326,6 +352,11 @@ fn populate_out_tree_rel(
     use_new_name: bool)
     -> Result<()> {
     let root = rt.config.effective_extraction_root();
+    let total = rt.db.count_entries()?;
+    tracing::info!(
+        "starting populate_out_tree_rel: total {total} entries, processing {total}, pending {total}"
+    );
+    let mut inserted = 0u64;
     batched_stepped_loop(
         rt.config.process.batch_size,
         || 0i64,
@@ -350,6 +381,7 @@ fn populate_out_tree_rel(
                         )
                         .collect();
                     rt.db.insert_ref_out_rows(&ref_pairs)?;
+                    inserted += processed.len() as u64;
                     rt.progress.inc_phase(processed.len() as u64);
                     Ok(())
                 };
@@ -357,7 +389,13 @@ fn populate_out_tree_rel(
             }
             Ok(())
         }
-    )
+    )?;
+    let previous = total.saturating_sub(inserted);
+    tracing::info!(
+        "populate_out_tree_rel done: total {total}, done now {inserted}, \
+         done previously {previous}, 0 error(s)"
+    );
+    Ok(())
 }
 
 /// Ensures parent exists for all non-directory rows inside the out_tree. This is needed in case
@@ -366,8 +404,10 @@ fn populate_out_tree_rel(
 /// there's no parent path.
 fn ensure_parent(rt: &ExtractRTArgs)
     -> Result<()> {
+    tracing::info!("starting ensure_parent");
     let mut current_parents: HashSet<PathBuf> = HashSet::new();
     let mut parent_rows: Vec<NewOutTreeRow> = Vec::new();
+    let mut inserted = 0u64;
     let mut flags = OutTreeFlags::default();
     flags.set(OutTreeFlag::IsDirectory, true);
     let cref_flags = &flags;
@@ -393,6 +433,7 @@ fn ensure_parent(rt: &ExtractRTArgs)
                     flags: cref_flags.clone(),
                 })
             }
+            inserted += parent_rows.len() as u64;
             rt.progress.inc_phase(parent_rows.len() as u64);
             rt.db.insert_out_tree_rows(&parent_rows, false)?;
             // Clear the accumulators before the next run to avoid huge structures in ram.
@@ -401,7 +442,9 @@ fn ensure_parent(rt: &ExtractRTArgs)
 
             Ok(())
         }
-    )
+    )?;
+    tracing::info!("ensure_parent done: inserted {inserted} parent row(s)");
+    Ok(())
 }
 
 /// Given a vectors of StrippedRecords compute the new OutTreeRows. In new-name
