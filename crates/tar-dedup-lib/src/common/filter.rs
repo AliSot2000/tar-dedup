@@ -62,7 +62,12 @@ pub fn joint_filter_phase(
             // phase bar goes straight from zero (no pre-seed) to `total`.
             let updated = apply_no_filter()?;
             pg.inc_both(updated);
-            tracing::info!("No filters present. All {updated} files selected.");
+            let previous = total.saturating_sub(updated);
+            tracing::info!(
+                "filter done: total {total}, done now {updated}, done previously {previous}, \
+                 {} error(s); no filters present, all {updated} files selected.",
+                db.count_errors(Some("filter"))?,
+            );
             debug_assert_eq!(total, updated, "Updated rows and total rows don't match");
             return Ok(());
         }
@@ -179,8 +184,14 @@ pub fn step_filters(
     )?;
 
     let total = db.count_entries()?;
-    tracing::info!("Filtered {total} entries, deemed: {included} included, {exclude_by_include} \
-        excluded by include filter, {exclude_by_exclude} excluded by exclude filter.");
+    let done_now = included + exclude_by_include + exclude_by_exclude;
+    let previous = total.saturating_sub(done_now);
+    tracing::info!(
+        "filter done: total {total}, done now {done_now}, done previously {previous}, \
+         {} error(s); deemed: {included} included, {exclude_by_include} excluded by include filter, \
+         {exclude_by_exclude} excluded by exclude filter.",
+        db.count_errors(Some("filter"))?,
+    );
     // The zero-leftover invariant only holds for the archive pipeline, where the
     // apply closure advances `phase`; extract rows stay in `pv` (Unarchived) until
     // the global promotion that follows the pass.

@@ -92,23 +92,47 @@ pub fn write_footer(
     shutdown: &Shutdown,
     bar: Option<&ProgressBar>)
     -> Result<()> {
+    
+    let db_len = std::fs::metadata(sqlite_path)
+        .map_err(|e| Error::io(sqlite_path, e))?
+        .len();
+    tracing::info!(
+        "starting footer database snapshot: reading {} ({db_len} bytes)",
+        sqlite_path.display(),
+    );
     let mut db_bytes = Vec::new();
     File::open(sqlite_path)
         .and_then(|mut f| f.read_to_end(&mut db_bytes))
         .map_err(|e| Error::io(sqlite_path, e))?;
+    tracing::info!("footer database snapshot read: {} bytes", db_bytes.len());
 
+    tracing::info!("starting footer database compression (xz -9e)");
     let xz_db_bytes = compress_footer_bytes(&db_bytes)?;
+    tracing::info!(
+        "footer database compressed: {} -> {} bytes",
+        db_bytes.len(),
+        xz_db_bytes.len(),
+    );
     let offset = std::fs::metadata(archive_path)
         .map_err(|e| Error::io(archive_path, e))?
         .len();
     // Integrity of the finished compressed archive: hash [0..offset). Timed for
     // the log only; the phase ledger Stop already happened before this point.
+    if let Some(bar) = bar {
+        bar.set_message("hashing archive content");
+    }
+    tracing::info!("starting archive hash computation: {offset} bytes");
     let content_digest = timed(
         || hash_archive_bytes(archive_path, offset, shutdown, bar),
         "archive integrity",
     )?;
-    let xz_db_digest = Sha1::digest(&xz_db_bytes);
+    tracing::info!("archive hash computation done: {offset} bytes");
 
+    tracing::info!("starting footer database hash");
+    let xz_db_digest = Sha1::digest(&xz_db_bytes);
+    tracing::info!("footer database hash done: {} bytes", xz_db_bytes.len());
+
+    tracing::info!("writing footer trailer and syncing");
     let mut out = OpenOptions::new()
         .append(true)
         .open(archive_path)
@@ -122,6 +146,10 @@ pub fn write_footer(
         .and_then(|_| out.write_all(&offset.to_le_bytes()))
         .and_then(|_| out.sync_all())
         .map_err(|e| Error::io(archive_path, e))?;
+    tracing::info!(
+        "footer trailer written; archive is now {} bytes",
+        offset + footer_fixed_overhead() + xz_db_bytes.len() as u64,
+    );
     Ok(())
 }
 
@@ -130,6 +158,7 @@ pub fn has_valid_footer(archive_path: &Path) -> bool {
     if !archive_path.is_file() {
         return false;
     }
+    tracing::info!("checking archive footer: {}", archive_path.display());
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -140,6 +169,11 @@ pub fn has_valid_footer(archive_path: &Path) -> bool {
     ));
     let ok = matches!(read_footer(archive_path, &tmp), Ok(true));
     let _ = std::fs::remove_file(&tmp);
+    if ok {
+        tracing::info!("archive footer valid: {}", archive_path.display());
+    } else {
+        tracing::debug!("archive footer absent or invalid: {}", archive_path.display());
+    }
     ok
 }
 
@@ -158,6 +192,10 @@ pub fn read_footer(archive_path: &Path, dest: &Path) -> Result<bool> {
         return Ok(false);
     };
 
+    tracing::info!(
+        "starting footer catalog extraction: {} compressed bytes",
+        layout.xz_len,
+    );
     // Read the stored xz catalog blob.
     file.seek(SeekFrom::Start(layout.xz_start))
         .map_err(|e| Error::io(archive_path, e))?;
@@ -176,12 +214,18 @@ pub fn read_footer(archive_path: &Path, dest: &Path) -> Result<bool> {
 
     // Decompress opaque catalog blob; sqlite validity is checked when the DB is opened.
     let db_bytes = decompress_footer_bytes(&xz_bytes)?;
+    tracing::info!(
+        "footer catalog decompressed: {} -> {} bytes",
+        layout.xz_len,
+        db_bytes.len(),
+    );
 
     // Create parent and write extracted db to disk.
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
     std::fs::write(dest, &db_bytes).map_err(|e| Error::io(dest, e))?;
+    tracing::info!("footer catalog extracted to {}", dest.display());
     Ok(true)
 }
 
@@ -202,8 +246,27 @@ pub fn verify_archive_integrity(archive_path: &Path, shutdown: &Shutdown,
     let Some(layout) = FooterLayout::from_file(archive_path, &mut file, len)? else {
         return Ok(false);
     };
+    tracing::info!(
+        "starting archive content hash: {} bytes",
+        layout.offset,
+    );
+    let started = std::time::Instant::now();
     let actual = hash_archive_bytes(archive_path, layout.offset, shutdown, bar)?;
-    Ok(actual == layout.content_digest)
+    let ok = actual == layout.content_digest;
+    if ok {
+        tracing::info!(
+            "archive content hash done: match ({} bytes in {})",
+            layout.offset,
+            crate::common::formatting::format_elapsed(started.elapsed()),
+        );
+    } else {
+        tracing::warn!(
+            "archive content hash done: MISMATCH ({} bytes in {})",
+            layout.offset,
+            crate::common::formatting::format_elapsed(started.elapsed()),
+        );
+    }
+    Ok(ok)
 }
 
 /// Convenience: extract footer DB next to the archive under a given name.
@@ -291,6 +354,7 @@ impl FooterLayout {
 /// the [`IntegrityVerdict`] distinguishes structure problems from hash mismatches.
 pub fn verify_footer(archive_path: &Path, shutdown: &Shutdown, bar: Option<&ProgressBar>)
     -> Result<IntegrityVerdict> {
+    tracing::info!("starting footer verification: {}", archive_path.display());
     let mut file = File::open(archive_path).map_err(|e| Error::io(archive_path, e))?;
     let len = file
         .metadata()
@@ -310,22 +374,28 @@ pub fn verify_footer(archive_path: &Path, shutdown: &Shutdown, bar: Option<&Prog
         bar.set_position(0);
         bar.set_message("hashing archive content");
     }
+    tracing::info!("starting archive content hash: {} bytes", layout.offset);
     let content_match =
         hash_file_range(archive_path, 0, layout.offset, shutdown, bar)? == layout.content_digest;
+    tracing::info!("archive content hash done: {}", if content_match { "match" } else { "MISMATCH" });
 
     if let Some(bar) = bar {
         bar.set_message("hashing database");
     }
+    tracing::info!("starting footer database hash: {} bytes", layout.xz_len);
     let db_match =
         hash_file_range(archive_path, layout.xz_start, layout.xz_len, shutdown, bar)?
             == layout.xz_digest;
+    tracing::info!("footer database hash done: {}", if db_match { "match" } else { "MISMATCH" });
 
-    Ok(match (content_match, db_match) {
+    let verdict = match (content_match, db_match) {
         (true, true) => IntegrityVerdict::Ok,
         (false, true) => IntegrityVerdict::ContentMismatch,
         (true, false) => IntegrityVerdict::DatabaseMismatch,
         (false, false) => IntegrityVerdict::BothMismatch,
-    })
+    };
+    tracing::info!("footer verification done: {verdict:?}");
+    Ok(verdict)
 }
 
 //==================================================================================================

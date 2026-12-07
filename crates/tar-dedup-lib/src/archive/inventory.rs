@@ -177,10 +177,9 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
          Those files won't be captured by hardlink detection");
     }
     // TODO: Add inspect with query for missing files. Ha???
+    let total = rt.db.count_entries()?;
     tracing::info!(
-        "inventory done: processed {} of {}, {} error(s)",
-        processed,
-        rt.db.count_entries()?,
+        "inventory done: total entries {total}, done now {processed}, done previously 0, {} error(s)",
         rt.db.count_errors(Some("inventory"))?,
     );
     let failed_implication = rt.db.count_id_implication()?;

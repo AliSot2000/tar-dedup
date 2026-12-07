@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::progress::{BarKind, BarScope, EXTRACT_MULTIPLIER, ProgressBarSet, register_mpb};
 use crate::shutdown::Shutdown;
 use crate::unarchive::filter::{ParseFilterBuffer, ingest_filters};
+use crate::common::logging::handle_integrity_result;
 
 const OPT_DB_ERROR: &str = "INVARIANT ERROR: Database expected to be present at this point";
 
@@ -56,6 +57,7 @@ fn resolve_extract_work(db_path: &Path) -> Result<(WorkPresence, ExtractRuntimeS
         Ok((WorkPresence::Absent, ExtractRuntimeState::new()))
     }
 }
+
 /// Establish the immutable bypass catalog and materialize a disposable extract
 /// work DB from it.
 ///
@@ -96,10 +98,15 @@ fn ensure_bypass_catalog(config: &ExtractConfig, reset_work_db: bool) -> Result<
     }
 
     if reset_work_db || !work_db.is_file() {
+        tracing::info!(
+            "materializing bypass work database from {}",
+            manifest.display()
+        );
         remove_work_db(&work_db)?;
         let tmp = work_db.with_file_name(format!("{DB_NAME}.tmp"));
         copy_file_reflink(&manifest, &tmp)?;
         std::fs::rename(&tmp, &work_db).map_err(|e| Error::io(&work_db, e))?;
+        tracing::info!("bypass work database materialized: {}", work_db.display());
     }
     Ok(())
 }
@@ -372,9 +379,17 @@ fn validate_exit_after_stage(config: &ExtractConfig) -> Result<()> {
 /// the extract invariants) after `phase` completed. See `db/integrity.rs` and
 /// `plans/025-sanity-checks.md`.
 fn verify_after_phase(rt: &ExtractRTArgs, phase: ExtractPipelinePhase) -> Result<()> {
-    let bar = rt.progress.begin_integrity(crate::db::extract_phase_check_count(rt.config, phase));
+    let total = crate::db::extract_phase_check_count(rt.config, phase);
+    tracing::info!(
+        "starting integrity checks after `{}`: {total} checks",
+        phase.as_str(),
+    );
+    let started = std::time::Instant::now();
+    let bar = rt.progress.begin_integrity(total);
     let tick = || bar.inc(1);
-    rt.db.integrity_check_after_extract(rt.config, phase, Some(&tick))
+    let result = rt.db.integrity_check_after_extract(rt.config, phase, Some(&tick));
+    handle_integrity_result(&result, total, started, phase.as_str());
+    result
 }
 
 /// Map a phase to its global-bar anchor and swap in the matching phase bar.

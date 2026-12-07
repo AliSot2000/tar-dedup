@@ -14,9 +14,13 @@ pub use crate::config::CleanupMode;
 
 /// Never touches archive or extraction trees (except relocating a kept DB).
 pub fn cleanup_workdir(config: &impl WorkLayout, mode: CleanupMode, bypass: bool) -> Result<()> {
-    remove_temp_files(config);
+    let work: &Path = config.paths().work_dir.as_ref();
+    let work_disp = work.display();
+    tracing::info!("starting cleanup: {work_disp}");
+
     let db_path = config.paths().db_path();
     let keep_db = resolve_keep_db(config, mode, &db_path)?;
+    remove_temp_files(config);
 
     if keep_db && db_path.is_file() {
         if bypass {
@@ -36,33 +40,35 @@ pub fn cleanup_workdir(config: &impl WorkLayout, mode: CleanupMode, bypass: bool
     }
 
     if !config.cleanup().keep_stage.always() {
-        let work = &config.paths().work_dir;
         if work.is_dir() {
             match fs::remove_dir_all(work) {
                 Ok(_) => (),
                 Err(e) => tracing::warn!(
-                    "failed to remove work dir {}: {}; leaving in place",
-                    work.display(),
-                    e,
+                    "failed to remove work dir {work_disp}: {e}; leaving in place",
                 ),
             }
         }
     }
 
+    tracing::info!("cleanup done: {work_disp}");
     Ok(())
 }
 
 /// Wipe work dir for `--fresh` (ignores keep flags).
 pub fn reset_workdir(config: &impl WorkLayout) -> Result<()> {
+    let work: &Path = config.paths().work_dir.as_ref();
+    let work_disp = work.display();
+
+    tracing::info!("starting fresh work-dir reset: {work_disp}");
     let db_path = config.paths().db_path();
     if db_path.is_file() {
         fs::remove_file(&db_path).map_err(|e| Error::io(&db_path, e))?;
     }
     remove_temp_files(config);
-    let work = &config.paths().work_dir;
     if work.is_dir() {
-        fs::remove_dir_all(work).map_err(|e| Error::io(work, e))?;
+        fs::remove_dir_all(&work).map_err(|e| Error::io(&work, e))?;
     }
+    tracing::info!("fresh work-dir reset done: {work_disp}");
     Ok(())
 }
 
@@ -77,6 +83,7 @@ fn remove_temp_files(config: &impl WorkLayout) {
 
 fn resolve_keep_db(config: &impl WorkLayout, mode: CleanupMode, db_path: &Path)
     -> Result<bool> {
+
     match config.cleanup().db_retention {
         DbRetention::Always => Ok(true),
         DbRetention::Never => Ok(false),

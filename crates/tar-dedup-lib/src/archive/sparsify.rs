@@ -64,10 +64,19 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
 
     // Skip sparsify operation.
     if !rt.config.sparse.sparsify {
+        let pending = rt.db.count_files_in_phase(FilePhase::Deduped)?;
+        tracing::info!(
+            "starting sparsify: total {pending}, processing {pending}, pending {pending} \
+             (disabled)"
+        );
         let n = rt.db.promote_deduped_to_sparsified()?;
         rt.progress.inc_global(n);
         rt.db.drop_sparsify_queue()?;
-        tracing::info!(count = n, "promoted all deduped → sparsified (min_pages unset)");
+        tracing::info!(
+            "sparsify done: total {n}, done now {n}, done previously 0, {} error(s); \
+             promoted all deduped → sparsified (disabled)",
+            rt.db.count_errors(Some("sparsify"))?,
+        );
         return Ok(());
     };
 
@@ -89,17 +98,19 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     let pending = rt.db.count_pending_sparsify_candidates(rt.config.sparse.min_pages)?;
     rt.progress.set_phase_total(workload);
     rt.progress.set_phase_position(workload.saturating_sub(pending));
+    tracing::info!(
+        "starting sparsify: total {workload}, processing {workload}, pending {pending} entries"
+    );
     if pending == 0 {
         rt.db.drop_sparsify_queue()?;
         sanity_no_deduped(rt.db)?;
+        tracing::info!(
+            "sparsify done: total {workload}, done now 0, done previously {workload}, \
+             {} error(s)",
+            rt.db.count_errors(Some("sparsify"))?,
+        );
         return Ok(());
     }
-    tracing::info!(
-        "starting sparsify: total {}, processing {}, pending {}",
-        rt.db.count_entries()?,
-        workload,
-        pending,
-    );
 
     // One bar per worker, materialized now so each worker can take its bar by
     // value; workers never touch `ProgressBarSet`.
@@ -149,9 +160,9 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
             rt.db.drop_sparsify_queue()?;
             sanity_no_deduped(rt.db)?;
             tracing::info!(
-                "sparsify done: processed {} of {}, {} error(s)",
-                workload.saturating_sub(pending) + completed,
-                workload,
+                "sparsify done: total {workload}, done now {completed}, \
+                 done previously {}, {} error(s)",
+                workload.saturating_sub(pending),
                 rt.db.count_errors(Some("sparsify"))?,
             );
             Ok(())

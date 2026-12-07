@@ -36,16 +36,19 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     let done = rt.db.count_rehashed_files()?;
     let pending = total.saturating_sub(done);
     tracing::info!(
-        "starting rehash: total {}, processing {}, pending {}",
-        rt.db.count_entries()?,
-        total,
-        pending,
+        "starting rehash: total {total}, processing {total}, pending {pending} entries",
     );
 
     if !rt.config.rehash {
+        // TODO should be doable with set phase. Need to ensure all files end in
+        //  extract_filtered before.
         let n = rt.db.skip_rehash()?;
         rt.progress.inc_global(n);
-        tracing::info!(promoted = n, "rehash skipped; extract_filtered → rehashed");
+        tracing::info!(
+            "rehash done: total {total}, done now {n}, done previously {done}, \
+             {} error(s); rehash disabled",
+            rt.db.count_errors(Some("rehash"))?,
+        );
         return Ok(());
     }
 
@@ -58,6 +61,11 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     rt.progress.inc_global(promoted);
 
     if pending == 0 {
+        tracing::info!(
+            "rehash done: total {total}, done now {promoted}, done previously {done}, \
+             {} error(s)",
+            rt.db.count_errors(Some("rehash"))?,
+        );
         return Ok(());
     }
 
@@ -113,9 +121,9 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
         false => {
             rt.db.drop_rehash_queue()?;
             tracing::info!(
-                "rehash done: processed {} of {}, {} error(s)",
-                done + counts.matches + counts.mismatches + counts.errors,
-                total,
+                "rehash done: total {total}, done now {}, done previously {done}, \
+                 {} error(s)",
+                counts.matches + counts.mismatches + counts.errors,
                 rt.db.count_errors(Some("rehash"))?,
             );
             if counts.mismatches > 0 {

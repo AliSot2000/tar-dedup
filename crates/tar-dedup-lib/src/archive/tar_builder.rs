@@ -70,6 +70,11 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     let progress = rt.progress;
     progress.set_phase_total(total_bytes);
     progress.set_phase_position(already_archived);
+    let remaining = total_bytes.saturating_sub(already_archived);
+    tracing::info!(
+        "starting archive: total {total_bytes} bytes, processing {remaining} bytes, \
+         pending {remaining} bytes",
+    );
 
     let mut writer = TarWriter::open(
         rt.config.paths.archive_path.clone(),
@@ -95,12 +100,8 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     if to_archive == 0 && already_archived == 0 {
         tracing::warn!("no staged files to archive");
     }
-
     tracing::info!(
-        "starting archive: total {}, processing {}, pending {} bytes",
-        rt.db.count_entries()?,
-        to_archive,
-        total_bytes.saturating_sub(already_archived),
+        "archive queue ready: {to_archive} file(s), {remaining} byte(s) pending"
     );
 
     let capture_error = |err: &FileStatError, fid, rec: &mut Recorder| {
@@ -237,7 +238,6 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
 
 
     // PRECONDITION: Any (force) aborts are not treated here anymore.else
-    tracing::info!("Finishing up session...");
     end_session(
         writer,
         rt,
@@ -255,9 +255,9 @@ pub fn run(rt: &ArchiveRTArgs) -> Result<()> {
     recorder.flush()?;
     let done_bytes = rt.db.sum_archived_canonical_bytes()?;
     tracing::info!(
-        "archive done: processed {} of {} bytes, {} error(s)",
-        done_bytes,
-        total_bytes,
+        "archive done: total {total_bytes} bytes, done now {} bytes, \
+         done previously {already_archived} bytes, {} error(s)",
+        done_bytes.saturating_sub(already_archived),
         rt.db.count_errors(Some("archive"))?,
     );
     Ok(())
@@ -318,11 +318,13 @@ fn run_bypass_archive(rt: &ArchiveRTArgs) -> Result<()> {
     if to_archive == 0 && already_archived == 0 {
         tracing::warn!("no staged files to archive");
     }
+    let remaining = total_bytes.saturating_sub(already_archived);
     tracing::info!(
-        "starting bypass-archive: total {}, processing {}, pending {} bytes",
-        rt.db.count_entries()?,
-        to_archive,
-        total_bytes.saturating_sub(already_archived),
+        "starting bypass-archive: total {total_bytes} bytes, processing {remaining} bytes, \
+         pending {remaining} bytes"
+    );
+    tracing::info!(
+        "bypass-archive queue ready: {to_archive} file(s), {remaining} byte(s) pending"
     );
 
     match batched_stepped_loop(
@@ -390,8 +392,10 @@ fn run_bypass_archive(rt: &ArchiveRTArgs) -> Result<()> {
     }
 
     // Promote the session's appended rows to `archived`, then finalize.
+    tracing::info!("starting bypass-archive finalization");
     let n_pending = rt.db.promote_pending_to_archived()?;
     rt.progress.inc_global(n_pending);
+    tracing::info!("promoted {n_pending} pending row(s) to archived");
     assert_eq!(
         0,
         rt.db.count_files_in_phase(FilePhase::Staged)?,
@@ -409,13 +413,15 @@ fn run_bypass_archive(rt: &ArchiveRTArgs) -> Result<()> {
         LedgerEvent::Stop,
         Utc::now(),
     );
+    tracing::info!("checkpointing bypass-archive work database");
     rt.db.checkpoint()?;
+    tracing::info!("bypass-archive work database checkpoint complete");
 
     let done_bytes = rt.db.sum_archived_canonical_bytes()?;
     tracing::info!(
-        "bypass-archive done: processed {} of {} bytes, {} error(s); product in {}",
-        done_bytes,
-        total_bytes,
+        "bypass-archive done: total {total_bytes} bytes, done now {} bytes, \
+         done previously {already_archived} bytes, {} error(s); product in {}",
+        done_bytes.saturating_sub(already_archived),
         rt.db.count_errors(Some("archive"))?,
         rt.config.paths.stage_dir().display(),
     );
@@ -488,9 +494,13 @@ fn append_snapshot(
     recorder: &mut Recorder)
     -> Result<()> {
 
+    tracing::info!("checkpointing work database for archive snapshot");
     rt.db.checkpoint()?;
+    tracing::info!("work database checkpoint complete");
     let src = rt.config.paths.db_path();
     let staging_target = rt.config.paths.stage_archive_snapshot();
+    let tar_dst = if is_init { SNAPSHOT_INIT_TAR_NAME } else { SNAPSHOT_TAR_NAME };
+    tracing::info!("starting archive snapshot write: {tar_dst}");
     let mut capture_error = |err: &io::Error, path: &Path| {
         recorder.record_session(
             ERROR_PHASE,
@@ -501,17 +511,19 @@ fn append_snapshot(
             ErrorFlags::default(),
         )
     };
-    match fs::copy(&src, &staging_target) {
-        Ok(_) => (),
+    let copied = match fs::copy(&src, &staging_target) {
+        Ok(n) => n,
         Err(e) => {
             capture_error(&e, &staging_target);
             return Err(Error::io(&staging_target, e));
         }
-    }
-    let tar_dst = if is_init { SNAPSHOT_INIT_TAR_NAME } else { SNAPSHOT_TAR_NAME };
+    };
     let result = writer
         .append_path(&staging_target, tar_dst, |_| ());
     let _ = fs::remove_file(&staging_target).map_err(|e| capture_error(&e, &staging_target));
+    if result.is_ok() {
+        tracing::info!("archive snapshot written: {tar_dst} ({copied} bytes)");
+    }
     result
 }
 
@@ -525,8 +537,10 @@ fn end_session(
     -> Result<()> {
 
     // Finish session by promoting to 'archived'
+    tracing::info!("starting archive session finalization");
     let n_pending = rt.db.promote_pending_to_archived()?;
     rt.progress.inc_global(n_pending);
+    tracing::info!("promoted {n_pending} pending row(s) to archived");
 
     // Full archive pass only: sanity check we have nothing left.
     if write_tar_eof {
@@ -540,11 +554,15 @@ fn end_session(
     append_snapshot(&mut writer, rt, false, recorder)?;
 
     rt.progress.set_phase_msg("archive finalizing compression stream");
+    tracing::info!("starting compression stream finalization");
     // `write_tar_eof` = final archive close (commit EOF); false = graceful session end.
     let result = writer.finalize(write_tar_eof);
 
     match result {
         Ok((session_bytes_in, bytes_out)) => {
+            tracing::info!(
+                "compression stream finalized: {session_bytes_in} -> {bytes_out} bytes"
+            );
             let archive_done_at = Utc::now();
             rt.db.finalize_tar_writer_session(session_id)?;
             rt.db.set_archive_bytes_in(bytes_in_base.saturating_add(session_bytes_in))?;
@@ -562,7 +580,9 @@ fn end_session(
             }
 
             if write_tar_eof && rt.config.pipeline.write_archive_footer {
+                tracing::info!("checkpointing work database before footer");
                 rt.db.checkpoint()?;
+                tracing::info!("work database checkpoint complete");
                 // Footer catalog is always xz -9e, independent of tar stream compression.
                 // The content-integrity hash reads the finished archive back; drop the
                 // phase/global bars so the trailer hash is the only bar shown.

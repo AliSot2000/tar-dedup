@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::{fs, io};
 
@@ -37,21 +38,17 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
     let mut recorder = Recorder::new(rt.db, !rt.config.process.no_errors, Some(rt.config.process.auto_flush_limit));
     let corpus = rt.db.count_out_tree_rows()?;
     rt.progress.set_phase_total(corpus);
-    let (ac, pc, ah, ph, ao, po) = status_message_rebuilding(rt)?;
-    tracing::info!(
-        "starting place: total {}, processing {}, pending {}",
-        corpus,
-        ac + ah + ao,
-        pc + ph + po,
-    );
+    tracing::info!("starting place");
 
     // Step 1.1 empty out source root prior to starting extraction.
     if rt.config.placement.clean_target && rt.config.placement.one_top_level.is_some() {
         assert!(!rt.config.placement.no_create_dir,
                 "INVARIANT ERROR: clean_target => no_create_dir is false");
         let root = rt.config.effective_extraction_root();
+        tracing::info!("starting clear extraction target: {}", root.display());
         capture_error(&mut recorder, &root, |p| fs::remove_dir_all(p))?;
         capture_error(&mut recorder, &root, |p| fs::create_dir_all(p))?;
+        tracing::info!("clear extraction target done: {}", root.display());
     }
 
     // Step 1.2 Create directoris if required
@@ -61,7 +58,6 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
 
     // Step 2, move the canonical files into place for link_tree
     if rt.config.placement.link_tree {
-        tracing::info!("Moving canonical file in place for link tree...");
         copy_canonicals_to_source(rt, &mut recorder)?;
         // INFO: For linking, we ignore the canonical_id
         materialize_link_tree(rt, &mut recorder)?;
@@ -76,14 +72,14 @@ pub fn run(rt: &ExtractRTArgs) -> Result<()> {
         materialize_hardlinks(rt, &mut recorder)?;
         materialize_others(rt, &mut recorder)?;
     }
+    tracing::info!("starting place flag propagation");
     let (placed, _ref_linked, _conflict, _removed, _errored, _skipped) =
         rt.db.apply_flags_to_files()?;
     tracing::info!(
-        "place done: processed {} of {}, {} error(s)",
-        placed,
-        corpus,
+        "place flag propagation done: placed {placed} file(s), {} error(s)",
         rt.db.count_errors(Some("place"))?,
     );
+    tracing::info!("place done");
 
     // INFO: Since all relevant things are stored in out_tree, we cna blanket promote here.
     if !rt.shutdown.is_interrupted() {
@@ -110,9 +106,11 @@ fn prepare_extraction_dir(
                   "PRECONDITION FAILED: OutTree must be built to run this function");
     debug_assert!(!rt.db.dir_tree_is_built().expect("dir_tree meta"),
                   "PRECONDITION FAILED: Only run if the dir tree is not built yet");
+    tracing::info!("starting prepare_extraction_dir");
     tracing::warn!("Building the Directory tree cannot be gracefully interrupted!");
 
     let mut already_checked = rt.config.effective_extraction_root().to_path_buf();
+    let mut processed = 0u64;
 
     batched_stepped_loop(
         rt.config.process.batch_size,
@@ -123,12 +121,14 @@ fn prepare_extraction_dir(
             for dir in dirs {
                 rt.shutdown.check_in_flight()?;
                 build_path(&rt.config, &mut already_checked, &dir.abs_path, dir.id, recorder)?;
+                processed += 1;
                 rt.progress.inc_both(1);
             }
             Ok(())
         }
     )?;
     rt.db.set_dir_tree_built()?;
+    tracing::info!("prepare_extraction_dir done: processed {processed} directory row(s)");
     Ok(())
 }
 
@@ -146,9 +146,18 @@ fn copy_canonicals_to_source(rt: &ExtractRTArgs, recorder: &mut Recorder)
     let total = rt.db.count_files_to_move(true)?;
     let done = rt.db.count_moved_files(true)?;
     let pending = total.saturating_sub(done);
+    tracing::info!(
+        "starting copy_canonicals_to_source: total {total}, processing {pending}, \
+         pending {pending} entries"
+    );
 
     if pending == 0 {
         rt.db.drop_canonical_move_queue()?;
+        tracing::info!(
+            "copy_canonicals_to_source done: total {total}, done now 0, \
+             done previously {done}, {} error(s)",
+            rt.db.count_errors(Some("place"))?,
+        );
         return Ok(());
     }
     rt.db.create_canonical_move_queue()?;
@@ -236,6 +245,11 @@ fn copy_canonicals_to_source(rt: &ExtractRTArgs, recorder: &mut Recorder)
     }
 
     rt.db.drop_canonical_move_queue()?;
+    tracing::info!(
+        "copy_canonicals_to_source done: total {total}, done now {pending}, \
+         done previously {done}, {} error(s)",
+        rt.db.count_errors(Some("place"))?,
+    );
     Ok(())
 }
 
@@ -251,6 +265,8 @@ fn materialize_link_tree(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<
     let shutdown = rt.shutdown.clone();
     let base_dir = rt.config.paths.extraction_root().join(&dir_name);
     let results = Mutex::new(Vec::new());
+    let processed = AtomicU64::new(0);
+    tracing::info!("starting materialize_link_tree");
     let pool = ThreadPoolBuilder::new()
         .num_threads(rt.config.process.io_jobs)
         .build()
@@ -303,6 +319,7 @@ fn materialize_link_tree(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<
             .lock()
             .expect("Result lock for link in place poisoned")
             .push((out.id, result.err()));
+        processed.fetch_add(1, Ordering::Relaxed);
         rt.progress.inc_both(1);
         Ok(())
     };
@@ -345,6 +362,11 @@ fn materialize_link_tree(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<
         }
     )?;
     recorder.flush()?;
+    tracing::info!(
+        "materialize_link_tree done: processed {} entries, {} error(s)",
+        processed.load(Ordering::Relaxed),
+        rt.db.count_errors(Some("place"))?,
+    );
     Ok(())
 }
 
@@ -357,6 +379,16 @@ enum MaterializeKind {
     Hardlinks,
     /// Symlinks, fifos, char/block devices (no copy).
     Others,
+}
+
+impl MaterializeKind {
+    fn label(self) -> &'static str {
+        match self {
+            MaterializeKind::Files => "materialize_files",
+            MaterializeKind::Hardlinks => "materialize_hardlinks",
+            MaterializeKind::Others => "materialize_others",
+        }
+    }
 }
 
 /// Unit of placement work: the file row plus the output row it materializes,
@@ -395,6 +427,25 @@ fn materialize_others(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<()>
 fn materialize_loop(rt: &ExtractRTArgs, recorder: &mut Recorder, kind: MaterializeKind)
     -> Result<()> {
     let ordered = matches!(kind, MaterializeKind::Files);
+    let label = kind.label();
+    let (total, pending) = match kind {
+        MaterializeKind::Files => (
+            rt.db.count_out_tree_canonicals(None)?,
+            rt.db.count_out_tree_canonicals(Some(false))?,
+        ),
+        MaterializeKind::Hardlinks => (
+            rt.db.count_out_tree_hardlinks(None)?,
+            rt.db.count_out_tree_hardlinks(Some(false))?,
+        ),
+        MaterializeKind::Others => (
+            rt.db.count_out_tree_others(None)?,
+            rt.db.count_out_tree_others(Some(false))?,
+        ),
+    };
+    let done_previous = total.saturating_sub(pending);
+    tracing::info!(
+        "starting {label}: total {total}, processing {total}, pending {pending} entries"
+    );
 
     // Progress bars, only needed for file copy.
     let mut bars = Vec::<Option<ProgressBar>>::new();
@@ -433,6 +484,7 @@ fn materialize_loop(rt: &ExtractRTArgs, recorder: &mut Recorder, kind: Materiali
     let mut queue_index = 0u64;
     let mut last_id = OutTreeId(0);
     // INFO: Cannot create three different closures. Would cause type conflict!
+    // TODO: Split this out.
     let pull = || -> Result<Vec<MaterializeWork>> {
         match kind {
             MaterializeKind::Files => {
@@ -524,6 +576,11 @@ fn materialize_loop(rt: &ExtractRTArgs, recorder: &mut Recorder, kind: Materiali
     if ordered {
         rt.db.drop_materialize_queue()?;
     }
+    tracing::info!(
+        "{label} done: total {total}, done now {pending}, done previously {done_previous}, \
+         {} error(s)",
+        rt.db.count_errors(Some("place"))?,
+    );
     Ok(())
 }
 
@@ -576,7 +633,7 @@ fn materialize_one(
 
     let stripped = w.canonical.to_stripped();
     let outcome = match kind {
-
+        // TODO: Split this out.
         MaterializeKind::Files => {
             let target = &w.out;
             let id = w.canonical.content_id()
@@ -758,46 +815,6 @@ fn build_other(canonical: &FileRecord, out_tree: &OutTreeRecord, try_special: bo
                 .map_err(|e| FileStatError::nix(&out_tree.abs_path, e))
         }
     }
-}
-
-/// Get the number of files, hardlinks and others. This is tuple notation
-/// 1. Total number of canonical files
-/// 2. Number of canonical files still pending
-/// 3. Total number of hard links
-/// 4. Number of hardlinks still pending
-/// 5. Total number of other entries
-/// 6. Number of other entries still pending
-fn status_message_rebuilding(rt: &ExtractRTArgs)
-    -> Result<(u64, u64, u64, u64, u64, u64)> {
-    let all_canonicals = rt.db.count_out_tree_canonicals(None)?;
-    let all_hardlinks = rt.db.count_out_tree_hardlinks(None)?;
-    let all_other = rt.db.count_out_tree_others(None)?;
-    // `Some(false)` selects rows neither placed nor errored — the pending work.
-    let pending_canonicals = rt.db.count_out_tree_canonicals(Some(false))?;
-    let pending_hardlinks = rt.db.count_out_tree_hardlinks(Some(false))?;
-    let pending_other = rt.db.count_out_tree_others(Some(false))?;
-
-    let other_msg = if rt.config.placement.recreate_none_file_entries {
-        &format!("{} of other entries, {pending_other} remaining.",
-                 all_other - pending_other)
-    } else {
-        ""
-    };
-
-    tracing::info!("
-        Placement Phase:
-        {} of files already copied, {pending_canonicals} remaining.
-        {} of hardlinks already created, {pending_hardlinks} remaining.
-        {other_msg}",
-        all_canonicals - pending_canonicals,
-        all_hardlinks - pending_hardlinks,
-    );
-    Ok((all_canonicals,
-        pending_canonicals,
-        all_hardlinks,
-        pending_hardlinks,
-        all_other,
-        pending_other))
 }
 
 fn process_results(
@@ -1282,6 +1299,8 @@ fn cleanup_stage(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<()> {
         && !rt.config.process.cleanup.keep_stage.always() {
         let cache_dir = rt.config.paths.extract_cache_dir();
         let mut last_id = 0u64;
+        let mut removed = 0u64;
+        tracing::info!("starting cleanup_stage");
         loop {
             let rows = rt.db.pull_extracted_cache_files::<StrippedRecord>(
                 last_id, rt.config.process.feed_chunk as u64)?;
@@ -1298,6 +1317,7 @@ fn cleanup_stage(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<()> {
                     recorder,
                     &target, |p| fs::remove_file(p)) {
                     Ok(()) => {
+                        removed += 1;
                         rt.db.set_file_flag(file.id, FileFlag::PayloadRemoved, true)?;
                     }
                     Err(e) => {
@@ -1314,6 +1334,10 @@ fn cleanup_stage(rt: &ExtractRTArgs, recorder: &mut Recorder) -> Result<()> {
                 }
             }
         }
+        tracing::info!(
+            "cleanup_stage done: removed {removed} cached payload(s), {} error(s)",
+            rt.db.count_errors(Some("place"))?,
+        );
     }
     Ok(())
 }

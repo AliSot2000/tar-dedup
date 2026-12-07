@@ -16,6 +16,7 @@ use fs4::fs_std::FileExt;
 use crate::archive_footer;
 use crate::common::cleanup::{self, CleanupMode};
 use crate::common::defaults::SNAPSHOT_INIT_TAR_NAME;
+use crate::common::logging::handle_integrity_result;
 use crate::common::start::{
     ProductPresence, StartAction, StartPolicy, WorkPresence, resolve_start,
 };
@@ -314,6 +315,56 @@ fn enter_phase(progress: &ProgressBarSet, phase: &PipelinePhase) {
     progress.begin_phase(phase.index(), name, kind);
 }
 
+
+/// Run the cross-phase integrity battery against the archive invariants after
+/// `phase` completed successfully. See `db/integrity.rs` and `plans/025-sanity-checks.md`.
+fn verify_after_phase(rt: &ArchiveRTArgs, phase: PipelinePhase) -> Result<()> {
+    let gate = crate::db::ArchiveGate {
+        eager_filter: rt.config.filter.eager_filter,
+        detect_hardlinks: !rt.config.indexing.no_hardlink_detection,
+        sparsify: rt.config.sparse.sparsify,
+        min_pages: rt.config.sparse.min_pages,
+    };
+    let total = crate::db::archive_phase_check_count(&gate, phase);
+    tracing::info!(
+        "starting integrity checks after `{}`: {total} checks",
+        phase.as_str(),
+    );
+    let started = std::time::Instant::now();
+    let bar = rt.progress.begin_integrity(total);
+    let tick = || bar.inc(1);
+    let result = rt.db.integrity_check_after_archive(&gate, phase, Some(&tick));
+    match &result {
+        Ok(()) => tracing::info!(
+            "integrity checks after `{}` done: {total} checks in {}",
+            phase.as_str(),
+            crate::common::formatting::format_elapsed(started.elapsed()),
+        ),
+        Err(e) => tracing::warn!(
+            "integrity checks after `{}` stopped: {e}",
+            phase.as_str(),
+        ),
+    }
+    handle_integrity_result(&result, total, started, phase.as_str());
+    result
+}
+
+/// Handle cleanup or any post operation actions. Importantly, these actions should only be run,
+/// in case the phase that is being treated has finished successfully.
+fn exit_phase(progress: &ProgressBarSet, phase: &PipelinePhase, db: &Database) -> Result<()> {
+    match phase {
+        PipelinePhase::Inventory => {progress.set_table_size(db.count_entries()?)},
+        PipelinePhase::Hash => {},
+        PipelinePhase::Filter => {},
+        PipelinePhase::Dedup => {},
+        PipelinePhase::Sparsify => {},
+        PipelinePhase::Stage => {},
+        PipelinePhase::Archive => {},
+        PipelinePhase::Done => {},
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // TEST
 // ---------------------------------------------------------------------------------------------------------------------
@@ -541,34 +592,4 @@ mod tests {
         let err = run(cfg, Shutdown::detached()).unwrap_err();
         assert!(err.to_string().contains("work already finished"), "{err}");
     }
-}
-
-/// Run the cross-phase integrity battery against the archive invariants after
-/// `phase` completed successfully. See `db/integrity.rs` and `plans/025-sanity-checks.md`.
-fn verify_after_phase(rt: &ArchiveRTArgs, phase: PipelinePhase) -> Result<()> {
-    let gate = crate::db::ArchiveGate {
-        eager_filter: rt.config.filter.eager_filter,
-        detect_hardlinks: !rt.config.indexing.no_hardlink_detection,
-        sparsify: rt.config.sparse.sparsify,
-        min_pages: rt.config.sparse.min_pages,
-    };
-    let bar = rt.progress.begin_integrity(crate::db::archive_phase_check_count(&gate, phase));
-    let tick = || bar.inc(1);
-    rt.db.integrity_check_after_archive(&gate, phase, Some(&tick))
-}
-
-/// Handle cleanup or any post operation actions. Importantly, these actions should only be run,
-/// in case the phase that is being treated has finished successfully.
-fn exit_phase(progress: &ProgressBarSet, phase: &PipelinePhase, db: &Database) -> Result<()> {
-    match phase {
-        PipelinePhase::Inventory => {progress.set_table_size(db.count_entries()?)},
-        PipelinePhase::Hash => {},
-        PipelinePhase::Filter => {},
-        PipelinePhase::Dedup => {},
-        PipelinePhase::Sparsify => {},
-        PipelinePhase::Stage => {},
-        PipelinePhase::Archive => {},
-        PipelinePhase::Done => {},
-    }
-    Ok(())
 }
